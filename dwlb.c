@@ -1466,11 +1466,12 @@ read_socket(void)
 	int cli_fd;
 	if ((cli_fd = accept(sock_fd, NULL, 0)) == -1)
 		EDIE("accept");
+	/* A client that connects and sends nothing must not freeze the bar. */
+	struct timeval tv = { .tv_usec = 100000 };
+	setsockopt(cli_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 	ssize_t len = recv(cli_fd, sockbuf, sizeof sockbuf - 1, 0);
-	if (len == -1)
-		EDIE("recv");
 	close(cli_fd);
-	if (len == 0)
+	if (len <= 0)
 		return;
 	sockbuf[len] = '\0';
 
