@@ -933,6 +933,20 @@ dwl_wm_output_layout(void *data, struct zdwl_ipc_output_v2 *dwl_wm_output,
 	bar->layout_idx = layout;
 }
 
+/* dwl repeats the title and layout even when only the tags changed. */
+static bool
+update_text(char **current, const char *text)
+{
+	if (*current && !strcmp(*current, text))
+		return false;
+	char *copy = strdup(text);
+	if (!copy)
+		EDIE("strdup");
+	free(*current);
+	*current = copy;
+	return true;
+}
+
 static void
 dwl_wm_output_title(void *data, struct zdwl_ipc_output_v2 *dwl_wm_output,
 	const char *title)
@@ -942,10 +956,7 @@ dwl_wm_output_title(void *data, struct zdwl_ipc_output_v2 *dwl_wm_output,
 
 	Bar *bar = (Bar *)data;
 
-	if (bar->window_title)
-		free(bar->window_title);
-	if (!(bar->window_title = strdup(title)))
-		EDIE("strdup");
+	update_text(&bar->window_title, title);
 }
 
 static void
@@ -961,9 +972,7 @@ dwl_wm_output_layout_symbol(void *data, struct zdwl_ipc_output_v2 *dwl_wm_output
 	Bar *bar = (Bar *)data;
 
 	/* Symbols are output-specific and may differ for the same layout. */
-	free(bar->layout);
-	if (!(bar->layout = strdup(layout)))
-		EDIE("strdup");
+	update_text(&bar->layout, layout);
 }
 
 static void
@@ -1208,19 +1217,13 @@ read_stdin(void)
 				bar->redraw = true;
 			}
 		} else if (!strcmp(wordbeg, "layout")) {
-			if (bar->layout)
-				free(bar->layout);
-			if (!(bar->layout = strdup(wordend)))
-				EDIE("strdup");
-			bar->redraw = true;
+			if (update_text(&bar->layout, wordend))
+				bar->redraw = true;
 		} else if (!strcmp(wordbeg, "title")) {
 			if (custom_title)
 				continue;
-			if (bar->window_title)
-				free(bar->window_title);
-			if (!(bar->window_title = strdup(wordend)))
-				EDIE("strdup");
-			bar->redraw = true;
+			if (update_text(&bar->window_title, wordend))
+				bar->redraw = true;
 		} else if (!strcmp(wordbeg, "selmon")) {
 			ADVANCE();
 			if ((val = atoi(wordbeg)) != bar->sel) {
