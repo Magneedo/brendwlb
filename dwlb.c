@@ -103,6 +103,7 @@
 	"Commands\n"							\
 	"	-target-socket [SOCKET-NAME]	set the socket to send command to. Sockets can be found in `$XDG_RUNTIME_DIR/dwlb/`\n"\
 	"	-status	[OUTPUT] [TEXT]		set status text\n"	\
+	"	-status-checked	[OUTPUT] [TEXT]	fail if no bar receives the status\n"	\
 	"	-status-stdin	[OUTPUT]		set status text from stdin\n"	\
 	"	-title	[OUTPUT] [TEXT]		set title text, if -custom-title is enabled\n"	\
 	"	-show [OUTPUT]			show bar\n"		\
@@ -1653,10 +1654,11 @@ event_loop(void)
 	}
 }
 
-static void
+static bool
 client_send_command(struct sockaddr_un *sock_address, const char *output,
 		    const char *cmd, const char *data, const char *target_socket)
 {
+	bool delivered = false;
 	DIR *dir;
 	if (!(dir = opendir(socketdir)))
 		EDIE("Could not open directory '%s'", socketdir);
@@ -1673,14 +1675,17 @@ client_send_command(struct sockaddr_un *sock_address, const char *output,
 	while ((de = readdir(dir))) {
 		if (!strncmp(de->d_name, "dwlb-", 5)) {
 			if (!target_socket || !strcmp(de->d_name, target_socket)) {
+				size_t sent = 0;
+				int n = snprintf(sock_address->sun_path, sizeof sock_address->sun_path, "%s/%s", socketdir, de->d_name);
+				if (n < 0 || (size_t)n >= sizeof sock_address->sun_path)
+					continue;
 				if ((sock_fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
 					EDIE("socket");
-				snprintf(sock_address->sun_path, sizeof sock_address->sun_path, "%s/%s", socketdir, de->d_name);
 				if (connect(sock_fd, (struct sockaddr *) sock_address, sizeof(*sock_address)) == -1) {
 					close(sock_fd);
 					continue;
 				}
-				for (size_t sent = 0; sent < len;) {
+				while (sent < len) {
 					ssize_t written = send(sock_fd, sockbuf + sent, len - sent, MSG_NOSIGNAL);
 					if (written == -1 && errno == EINTR)
 						continue;
@@ -1690,12 +1695,15 @@ client_send_command(struct sockaddr_un *sock_address, const char *output,
 					}
 					sent += written;
 				}
+				if (sent == len)
+					delivered = true;
 				close(sock_fd);
 			}
 		}
 	}
 
 	closedir(dir);
+	return delivered;
 }
 
 void
@@ -1716,6 +1724,8 @@ main(int argc, char **argv)
 	/* Establish socket directory */
 	if (!(xdgruntimedir = getenv("XDG_RUNTIME_DIR")))
 		DIE("Could not retrieve XDG_RUNTIME_DIR");
+	if (strlen(xdgruntimedir) + sizeof "/dwlb/dwlb-49" > sizeof sock_address.sun_path)
+		DIE("XDG_RUNTIME_DIR path is too long");
 	snprintf(socketdir, sizeof socketdir, "%s/dwlb", xdgruntimedir);
 	if (mkdir(socketdir, S_IRWXU) == -1)
 		if (errno != EEXIST)
@@ -1733,11 +1743,12 @@ main(int argc, char **argv)
 		i += 2;
 	}
 	for (; i < argc; i++) {
-		if (!strcmp(argv[i], "-status")) {
+		if (!strcmp(argv[i], "-status") || !strcmp(argv[i], "-status-checked")) {
+			bool checked = !strcmp(argv[i], "-status-checked");
 			if (++i + 1 >= argc)
 				DIE("Option -status requires two arguments");
-			client_send_command(&sock_address, argv[i], "status", argv[i + 1], target_socket);
-			return 0;
+			bool sent = client_send_command(&sock_address, argv[i], "status", argv[i + 1], target_socket);
+			return checked && !sent;
 		} else if (!strcmp(argv[i], "-status-stdin")) {
 			if (++i >= argc)
 				DIE("Option -status-stdin requires an argument");
