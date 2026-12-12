@@ -20,7 +20,9 @@ window's title and a status text with clickable regions.
 
 ## Build and install
 
-You need wayland, wayland-protocols, pixman and fcft.
+You need wayland, wayland-protocols, pixman and fcft. The Makefile adds the
+hardening flags Arch's packages get (fortified libc calls, stack clash and
+control-flow protection, full RELRO).
 
 ```sh
 make

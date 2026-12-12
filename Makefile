@@ -2,6 +2,11 @@ BINS = dwlb
 
 PREFIX ?= /usr/local
 CFLAGS += -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -O2 -flto -DNDEBUG
+# The hardening Arch's makepkg gives packages: checked libc calls, stack clash
+# and control-flow protection, full RELRO.
+CPPFLAGS += -D_FORTIFY_SOURCE=3
+CFLAGS += -fstack-clash-protection -fcf-protection
+LDFLAGS += -Wl,-z,relro,-z,now
 
 all: $(BINS)
 
@@ -44,7 +49,10 @@ dwl-ipc-unstable-v2-protocol.o: dwl-ipc-unstable-v2-protocol.h
 dwlb.o: utf8.h config.h xdg-shell-protocol.h xdg-output-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h dwl-ipc-unstable-v2-protocol.h
 
 # Protocol dependencies
-dwlb: xdg-shell-protocol.o xdg-output-unstable-v1-protocol.o wlr-layer-shell-unstable-v1-protocol.o dwl-ipc-unstable-v2-protocol.o
+PROTOCOLS = xdg-shell-protocol.o xdg-output-unstable-v1-protocol.o \
+            wlr-layer-shell-unstable-v1-protocol.o dwl-ipc-unstable-v2-protocol.o
+dwlb: $(PROTOCOLS)
+dwlb.o $(PROTOCOLS): Makefile
 
 # Library dependencies
 dwlb: CFLAGS+=$(shell pkg-config --cflags wayland-client wayland-cursor fcft pixman-1)
