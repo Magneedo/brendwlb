@@ -139,7 +139,17 @@ typedef struct {
 	uint32_t colors_l, colors_c;
 	Button *buttons;
 	uint32_t buttons_l, buttons_c;
+	uint32_t width;
+	bool width_valid;
 } CustomText;
+
+typedef struct {
+	struct wl_buffer *wl_buffer;
+	uint32_t *data;
+	pixman_image_t *image;
+	size_t size;
+	bool busy;
+} FrameBuffer;
 
 typedef struct {
 	struct wl_output *wl_output;
@@ -155,6 +165,12 @@ typedef struct {
 	uint32_t width, height;
 	uint32_t textpadding;
 	uint32_t stride, bufsize;
+
+	FrameBuffer buffers[2];
+	pixman_image_t *foreground;
+	pixman_image_t *foreground_mask;
+	pixman_image_t *background;
+	uint32_t scratch_w, scratch_h;
 	
 	uint32_t mtags, ctags, urg, sel;
 	char *layout, *window_title;
@@ -216,7 +232,49 @@ static void
 wl_buffer_release(void *data, struct wl_buffer *wl_buffer)
 {
 	/* Sent by the compositor when it's no longer using this buffer */
-	wl_buffer_destroy(wl_buffer);
+	if (data) {
+		FrameBuffer *fb = (FrameBuffer *)data;
+		fb->busy = false;
+	} else {
+		wl_buffer_destroy(wl_buffer);
+	}
+}
+
+static void
+free_bar_buffers(Bar *bar)
+{
+	for (size_t i = 0; i < LENGTH(bar->buffers); i++) {
+		FrameBuffer *fb = &bar->buffers[i];
+		if (fb->image) {
+			pixman_image_unref(fb->image);
+			fb->image = NULL;
+		}
+		if (fb->data) {
+			munmap(fb->data, fb->size);
+			fb->data = NULL;
+		}
+		if (fb->wl_buffer) {
+			wl_buffer_destroy(fb->wl_buffer);
+			fb->wl_buffer = NULL;
+		}
+		fb->size = 0;
+		fb->busy = false;
+	}
+	if (bar->foreground) {
+		pixman_image_set_alpha_map(bar->foreground, NULL, 0, 0);
+		pixman_image_unref(bar->foreground);
+		bar->foreground = NULL;
+	}
+	if (bar->foreground_mask) {
+		pixman_image_unref(bar->foreground_mask);
+		bar->foreground_mask = NULL;
+	}
+	if (bar->background) {
+		pixman_image_unref(bar->background);
+		bar->background = NULL;
+	}
+	bar->scratch_w = 0;
+	bar->scratch_h = 0;
 }
 
 static const struct wl_buffer_listener wl_buffer_listener = {
@@ -271,6 +329,10 @@ draw_text(char *text,
 	pixman_image_t *fg_mask_fill = NULL;
 	pixman_color_t *cur_fg_color = fg_color;
 	pixman_color_t *cur_bg_color = bg_color;
+	pixman_color_t *fg_run_color = NULL;
+	pixman_color_t *bg_run_color = NULL;
+	uint32_t fg_run_x1 = 0, fg_run_x2 = 0;
+	uint32_t bg_run_x1 = 0, bg_run_x2 = 0;
 	if (draw_fg)
 		fg_mask_fill= pixman_image_create_solid_fill(&(pixman_color_t){0xFFFF,0xFFFF,0xFFFF,0xFFFF});
 
@@ -311,15 +373,31 @@ draw_text(char *text,
 		if (draw_fg) {
 			/* Detect and handle pre-rendered glyphs (e.g. emoji) */
 			if (pixman_image_get_format(glyph->pix) == PIXMAN_a8r8g8b8) {
+				if (fg_run_color) {
+					pixman_image_fill_boxes(PIXMAN_OP_OVER, foreground,
+						fg_run_color, 1, &(pixman_box32_t){
+							.x1 = fg_run_x1, .x2 = fg_run_x2,
+							.y1 = 0, .y2 = buf_height
+						});
+					fg_run_color = NULL;
+				}
 				pixman_image_composite32(
 					PIXMAN_OP_OVER, glyph->pix, NULL, foreground, 0, 0, 0, 0,
 					x + glyph->x, y - glyph->y, glyph->width, glyph->height);
 			} else {
-				pixman_image_fill_boxes(PIXMAN_OP_OVER, foreground,
-					cur_fg_color, 1, &(pixman_box32_t){
-						.x1 = x, .x2 = nx,
-						.y1 = 0, .y2 = buf_height
-					});
+				if (fg_run_color && (fg_run_color != cur_fg_color || x != fg_run_x2)) {
+					pixman_image_fill_boxes(PIXMAN_OP_OVER, foreground,
+						fg_run_color, 1, &(pixman_box32_t){
+							.x1 = fg_run_x1, .x2 = fg_run_x2,
+							.y1 = 0, .y2 = buf_height
+						});
+					fg_run_color = NULL;
+				}
+				if (!fg_run_color) {
+					fg_run_color = cur_fg_color;
+					fg_run_x1 = x;
+				}
+				fg_run_x2 = nx;
 			}
 			pixman_image_composite32(
 				PIXMAN_OP_OVER, glyph->pix, fg_mask_fill, foreground_mask, 0, 0, 0, 0,
@@ -327,15 +405,38 @@ draw_text(char *text,
 		}
 		
 		if (draw_bg) {
-			pixman_image_fill_boxes(PIXMAN_OP_OVER, background,
-						cur_bg_color, 1, &(pixman_box32_t){
-							.x1 = x, .x2 = nx,
-							.y1 = 0, .y2 = buf_height
-						});
+			if (bg_run_color && (bg_run_color != cur_bg_color || x != bg_run_x2)) {
+				pixman_image_fill_boxes(PIXMAN_OP_OVER, background,
+					bg_run_color, 1, &(pixman_box32_t){
+						.x1 = bg_run_x1, .x2 = bg_run_x2,
+						.y1 = 0, .y2 = buf_height
+					});
+				bg_run_color = NULL;
+			}
+			if (!bg_run_color) {
+				bg_run_color = cur_bg_color;
+				bg_run_x1 = x;
+			}
+			bg_run_x2 = nx;
 		}
 		
 		/* increment pen position */
 		x = nx;
+	}
+
+	if (fg_run_color) {
+		pixman_image_fill_boxes(PIXMAN_OP_OVER, foreground,
+			fg_run_color, 1, &(pixman_box32_t){
+				.x1 = fg_run_x1, .x2 = fg_run_x2,
+				.y1 = 0, .y2 = buf_height
+			});
+	}
+	if (bg_run_color) {
+		pixman_image_fill_boxes(PIXMAN_OP_OVER, background,
+			bg_run_color, 1, &(pixman_box32_t){
+				.x1 = bg_run_x1, .x2 = bg_run_x2,
+				.y1 = 0, .y2 = buf_height
+			});
 	}
 	
 	if (draw_fg)
@@ -365,10 +466,9 @@ draw_text(char *text,
 	draw_text(text, 0, 0, NULL, NULL, NULL, NULL, NULL, maxwidth, 0, padding, NULL, 0)
 
 static int
-draw_frame(Bar *bar)
+init_frame_buffer(Bar *bar, FrameBuffer *fb, bool pooled)
 {
-	/* Allocate buffer to be attached to the surface */
-        int fd = allocate_shm_file(bar->bufsize);
+	int fd = allocate_shm_file(bar->bufsize);
 	if (fd == -1)
 		return -1;
 
@@ -380,17 +480,80 @@ draw_frame(Bar *bar)
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, bar->bufsize);
 	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, bar->width, bar->height, bar->stride, WL_SHM_FORMAT_ARGB8888);
-	wl_buffer_add_listener(buffer, &wl_buffer_listener, NULL);
+	wl_buffer_add_listener(buffer, &wl_buffer_listener, pooled ? fb : NULL);
 	wl_shm_pool_destroy(pool);
 	close(fd);
 
-	/* Pixman image corresponding to main buffer */
-	pixman_image_t *final = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width, bar->height, data, bar->width * 4);
-	
-	/* Text background and foreground layers */
-	pixman_image_t *foreground = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width, bar->height, NULL, bar->width * 4);
-	pixman_image_t *foreground_mask = pixman_image_create_bits(PIXMAN_a8, bar->width, bar->height, NULL, 0);
-	pixman_image_t *background = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width, bar->height, NULL, bar->width * 4);
+	pixman_image_t *image = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width, bar->height, data, bar->stride);
+	if (!image) {
+		wl_buffer_destroy(buffer);
+		munmap(data, bar->bufsize);
+		return -1;
+	}
+
+	fb->wl_buffer = buffer;
+	fb->data = data;
+	fb->image = image;
+	fb->size = bar->bufsize;
+	fb->busy = false;
+	return 0;
+}
+
+static int
+ensure_bar_scratch(Bar *bar)
+{
+	if (bar->scratch_w == bar->width && bar->scratch_h == bar->height
+	    && bar->foreground && bar->foreground_mask && bar->background)
+		return 0;
+
+	free_bar_buffers(bar);
+	bar->foreground = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width, bar->height, NULL, bar->stride);
+	bar->foreground_mask = pixman_image_create_bits(PIXMAN_a8, bar->width, bar->height, NULL, 0);
+	bar->background = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width, bar->height, NULL, bar->stride);
+	if (!bar->foreground || !bar->foreground_mask || !bar->background) {
+		free_bar_buffers(bar);
+		return -1;
+	}
+	bar->scratch_w = bar->width;
+	bar->scratch_h = bar->height;
+	return 0;
+}
+
+static int
+draw_frame(Bar *bar)
+{
+	if (!bar->configured || !bar->width || !bar->height)
+		return 0;
+	if (ensure_bar_scratch(bar) == -1)
+		return -1;
+
+	FrameBuffer *fb = NULL;
+	FrameBuffer temp = {0};
+	for (size_t i = 0; i < LENGTH(bar->buffers); i++) {
+		if (!bar->buffers[i].busy) {
+			fb = &bar->buffers[i];
+			break;
+		}
+	}
+	if (fb) {
+		if (!fb->wl_buffer && init_frame_buffer(bar, fb, true) == -1)
+			return -1;
+	} else {
+		if (init_frame_buffer(bar, &temp, false) == -1)
+			return -1;
+		fb = &temp;
+	}
+
+	pixman_image_t *final = fb->image;
+	pixman_image_t *foreground = bar->foreground;
+	pixman_image_t *foreground_mask = bar->foreground_mask;
+	pixman_image_t *background = bar->background;
+
+	pixman_image_set_alpha_map(foreground, NULL, 0, 0);
+	memset(fb->data, 0, bar->bufsize);
+	memset(pixman_image_get_data(foreground), 0, (size_t)pixman_image_get_stride(foreground) * bar->height);
+	memset(pixman_image_get_data(foreground_mask), 0, (size_t)pixman_image_get_stride(foreground_mask) * bar->height);
+	memset(pixman_image_get_data(background), 0, (size_t)pixman_image_get_stride(background) * bar->height);
 	
 	/* Draw on images */
 	uint32_t x = 0;
@@ -446,7 +609,14 @@ draw_frame(Bar *bar)
 		      &inactive_fg_color, &inactive_bg_color, bar->width,
 		      bar->height, bar->textpadding, NULL, 0);
 	
-	uint32_t status_width = TEXT_WIDTH(bar->status.text, bar->width - x, bar->textpadding);
+	uint32_t status_width;
+	if (!bar->status.text[0]) {
+		status_width = 0;
+	} else if (bar->status.width_valid && bar->status.width + 2 * bar->textpadding <= bar->width - x) {
+		status_width = bar->status.width + 2 * bar->textpadding;
+	} else {
+		status_width = TEXT_WIDTH(bar->status.text, bar->width - x, bar->textpadding);
+	}
 	draw_text(bar->status.text, bar->width - status_width, y, foreground, foreground_mask,
 		  background, &inactive_fg_color, &inactive_bg_color,
 		  bar->width, bar->height, bar->textpadding,
@@ -487,12 +657,13 @@ draw_frame(Bar *bar)
 	pixman_image_set_alpha_map(foreground, foreground_mask, 0, 0);
 	pixman_image_composite32(PIXMAN_OP_OVER, foreground, foreground_mask, final, 0, 0, 0, 0, 0, 0, bar->width, bar->height);
 
-	pixman_image_unref(foreground);
-	pixman_image_unref(foreground_mask);
-	pixman_image_unref(background);
-	pixman_image_unref(final);
-	
-	munmap(data, bar->bufsize);
+	struct wl_buffer *buffer = fb->wl_buffer;
+	if (fb == &temp) {
+		pixman_image_unref(temp.image);
+		munmap(temp.data, temp.size);
+	} else {
+		fb->busy = true;
+	}
 
 	wl_surface_set_buffer_scale(bar->wl_surface, buffer_scale);
 	wl_surface_attach(bar->wl_surface, buffer, 0, 0);
@@ -848,6 +1019,7 @@ show_bar(Bar *bar)
 static void
 hide_bar(Bar *bar)
 {
+	free_bar_buffers(bar);
 	zwlr_layer_surface_v1_destroy(bar->layer_surface);
 	wl_surface_destroy(bar->wl_surface);
 
@@ -1072,6 +1244,7 @@ handle_global(void *data, struct wl_registry *registry,
 static void
 teardown_bar(Bar *bar)
 {
+	free_bar_buffers(bar);
 	if (bar->status.colors)
 		free(bar->status.colors);
 	if (bar->status.buttons)
@@ -1440,8 +1613,12 @@ parse_into_customtext(CustomText *ct, char *text)
 	
 		
 		ct->text[str_pos] = '\0';
+		ct->width = x;
+		ct->width_valid = last_cp != 0;
 	} else {
 		snprintf(ct->text, sizeof ct->text, "%s", text);
+		ct->width = 0;
+		ct->width_valid = false;
 	}
 }
 
@@ -1449,6 +1626,8 @@ static void
 copy_customtext(CustomText *from, CustomText *to)
 {
 	snprintf(to->text, sizeof to->text, "%s", from->text);
+	to->width = from->width;
+	to->width_valid = from->width_valid;
 	to->colors_l = to->buttons_l = 0;
 	for (uint32_t i = 0; i < from->colors_l; i++) {
 		Color *color;

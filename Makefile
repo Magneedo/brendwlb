@@ -1,7 +1,7 @@
 BINS = dwlb
 
 PREFIX ?= /usr/local
-CFLAGS += -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -O2 -flto -DNDEBUG
+CFLAGS += -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -O2 -march=native -flto -DNDEBUG
 # The hardening Arch's makepkg gives packages: checked libc calls, stack clash
 # and control-flow protection, full RELRO.
 CPPFLAGS += -D_FORTIFY_SOURCE=3
